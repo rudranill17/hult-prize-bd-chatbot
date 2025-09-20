@@ -1,0 +1,100 @@
+# app.py
+"""
+Simple doc-based chatbot for Hugging Face Space (Gradio).
+- Put your document as 'knowledge.txt' in the same folder.
+- Uses sentence-transformers (all-MiniLM-L6-v2) for embeddings (small, fast).
+- Uses google/flan-t5-small as the generator (CPU-friendly).
+"""
+
+import os
+import numpy as np
+from sentence_transformers import SentenceTransformer
+from transformers import pipeline
+import gradio as gr
+import math
+
+# --- CONFIG ---
+CHUNK_WORD_SIZE = 120    # words per chunk (small enough to keep context short)
+TOP_K = 3               # how many chunks to fetch
+GEN_MAX_TOKENS = 180
+
+# --- Load knowledge ---
+if not os.path.exists("knowledge.txt"):
+    raise FileNotFoundError("Please upload 'knowledge.txt' (the doc converted to plain text).")
+
+with open("knowledge.txt", "r", encoding="utf-8") as f:
+    raw_text = f.read().strip()
+
+# Simple chunker: split by words into chunks of CHUNK_WORD_SIZE
+def chunk_text(text, chunk_size=CHUNK_WORD_SIZE):
+    words = text.split()
+    chunks = []
+    i = 0
+    while i < len(words):
+        chunk = " ".join(words[i : i + chunk_size])
+        chunks.append(chunk)
+        i += chunk_size
+    return chunks
+
+chunks = chunk_text(raw_text)
+
+# --- Embedding model (small & efficient) ---
+embedder = SentenceTransformer("all-MiniLM-L6-v2")
+chunk_embeddings = embedder.encode(chunks, convert_to_numpy=True, show_progress_bar=True)
+
+# --- Generator model (flan-t5-small) ---
+device = 0 if __import__("torch").cuda.is_available() else -1
+generator = pipeline("text2text-generation", model="google/flan-t5-small", device=device, truncation=True)
+
+def cosine_sim(a, b):
+    # a: (D,), b: (N, D)
+    a_norm = a / (np.linalg.norm(a) + 1e-10)
+    b_norm = b / (np.linalg.norm(b, axis=1, keepdims=True) + 1e-10)
+    sims = np.dot(b_norm, a_norm)
+    return sims
+
+def retrieve_relevant_chunks(question, top_k=TOP_K):
+    q_emb = embedder.encode([question], convert_to_numpy=True)[0]
+    sims = cosine_sim(q_emb, chunk_embeddings)  # shape (num_chunks,)
+    top_idx = sims.argsort()[-top_k:][::-1]
+    top_chunks = [chunks[i] for i in top_idx]
+    return top_chunks, sims[top_idx]
+
+def make_prompt(question, context_chunks):
+    context = "\n\n".join(context_chunks)
+    prompt = (
+        "You are an assistant that answers questions using ONLY the context provided. "
+        "If the answer is not contained in the context, say you couldn't find an exact answer and provide helpful suggestions.\n\n"
+        f"Context:\n{context}\n\nQuestion: {question}\nAnswer concisely and accurately:"
+    )
+    return prompt
+
+def answer_question(question):
+    if not question or question.strip() == "":
+        return "Please type your question."
+    top_chunks, scores = retrieve_relevant_chunks(question)
+    prompt = make_prompt(question, top_chunks)
+    # Use the generator to create the final answer
+    output = generator(prompt, max_length=GEN_MAX_TOKENS, do_sample=False)[0]["generated_text"]
+    # If the model gives back something short, show context too:
+    return output + "\n\n---\nRelevant passages used:\n\n" + "\n\n---\n".join(top_chunks)
+
+# --- Gradio UI ---
+with gr.Blocks(title="Hult Prize Organizer Support Bot") as demo:
+    gr.Markdown("# Hult Prize Organizer Support Bot\nAsk questions and the bot will answer using the uploaded document.")
+    chat = gr.Chatbot()
+    msg = gr.Textbox(placeholder="Ask a question about the Hult Prize process, events, templates, etc.")
+    clear = gr.Button("Clear")
+
+    history = gr.State([])
+
+    def user_submit(user_message, history):
+        bot_response = answer_question(user_message)
+        history = history + [[user_message, bot_response]]
+        return "", history
+
+    msg.submit(user_submit, [msg, history], [msg, chat])
+    clear.click(lambda: [], None, chat)
+
+if __name__ == "__main__":
+    demo.launch()
